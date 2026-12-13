@@ -193,6 +193,11 @@ def plan_and_apply(cal, state, desired, now, dry_run, protect=None):
                 stats["conflicts"] += 1
             continue
         if st is None:
+            if srv and end < now:
+                # 日历里已有、同步记录里没有的已结束日程（记录丢失，或之前因放假等原因移出了记录）：
+                # 可能被你改过（比如拖到了补课日），保持原样，不重写
+                stats["kept_past"] += 1
+                continue
             action = "adopt" if srv else "create"
         elif srv is None:
             # 你在手机上删掉了这节课：以后不再写回

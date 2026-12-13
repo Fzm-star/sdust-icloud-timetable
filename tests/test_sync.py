@@ -156,12 +156,20 @@ def main():
     s, _ = run(cal, st, tiny, now=datetime(2026, 9, 1, 8, 0))  # 学期初：大量未来课程
     check("安全保护：大批删除被拦下", s["deleted"] == 0 and s["failed"] == 1 and len(cal.items) == before)
 
-    # 同步记录丢失：接管已有日程，不重复创建
+    # 同步记录丢失：接管未来的日程，不重复创建；已结束的保持原样
     cal2, st2 = FakeCal(), {"events": {}, "notices": {"initialized_terms": [], "seen": []}}
-    run(cal2, st2, base)
+    _, d2 = run(cal2, st2, base)
+    n_past = len([u for u in d2 if d2[u][2] < NOW])
+    past_uid = find(d2, "高等数学", 3)
+    cal2.user_edit(past_uid)  # 比如你把第 3 周那节拖到了补课日
+    edited = cal2.items[past_uid]
     st_lost = {"events": {}, "notices": {"initialized_terms": [], "seen": []}}
     s, _ = run(cal2, st_lost, base)
-    check("记录丢失：接管 40 个已有日程，不重复", s["adopted"] == 40 and len(cal2.items) == 40)
+    check("记录丢失：接管未来日程，不重复创建", 0 < n_past < 40 and s["adopted"] == 40 - n_past and s["created"] == 0 and len(cal2.items) == 40)
+    check("记录丢失：已结束的日程保持原样（你改过的不被改回）", s["kept_past"] == n_past and cal2.items[past_uid] == edited
+          and past_uid not in st_lost["events"])
+    s, _ = run(cal2, st_lost, base)
+    check("记录丢失：再次运行也不动已结束的", s["kept_past"] == n_past and s["adopted"] == 0 and s["updated"] == 0 and cal2.items[past_uid] == edited)
 
     # 调课提醒
     cal3, st3 = FakeCal(), {"events": {}, "notices": {"initialized_terms": [], "seen": []}}
