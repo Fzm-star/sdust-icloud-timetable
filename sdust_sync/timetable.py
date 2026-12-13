@@ -232,12 +232,20 @@ def _at(start, week, weekday, hm, plus=0):
     return datetime(d.year, d.month, d.day, hm[0], hm[1]) + timedelta(minutes=plus)
 
 
-def build_events(courses, start, times=None, duration=DEFAULT_DURATION):
+def class_date(start, week, weekday):
+    return monday_of(start) + timedelta(days=(week - 1) * 7 + weekday - 1)
+
+
+def build_events(courses, start, times=None, duration=DEFAULT_DURATION, skip_dates=None):
+    """skip_dates：不上课的日期（放假）。这些日子的课不生成，也不计入“第几次课、共几次”"""
     times = times or DEFAULT_TIMES
+    skip = skip_dates or set()
     by_key = {}
     for c in courses:
         by_key.setdefault((c.name, c.teacher), [])
         for w in c.weeks:
+            if class_date(start, w, c.weekday) in skip:
+                continue
             by_key[(c.name, c.teacher)].append((w, c.weekday, c.indexes[0]))
     for v in by_key.values():
         v.sort()
@@ -245,6 +253,8 @@ def build_events(courses, start, times=None, duration=DEFAULT_DURATION):
     for c in courses:
         allv = by_key[(c.name, c.teacher)]
         for w in c.weeks:
+            if class_date(start, w, c.weekday) in skip:
+                continue
             pos = allv.index((w, c.weekday, c.indexes[0]))
             this_week = [e for e in allv if e[0] == w]
             week_pos = this_week.index(allv[pos])
@@ -317,6 +327,19 @@ def vevent_lines(uid, summary, start, end, desc="", location="", alarm=0, stamp=
         L += ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:" + esc(summary), "TRIGGER:PT0M", "END:VALARM"]
     elif alarm and alarm > 0:
         L += ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:" + esc(summary), "TRIGGER:-PT%dM" % alarm, "END:VALARM"]
+    L.append("END:VEVENT")
+    return L
+
+
+def allday_lines(uid, summary, first, last, desc="", stamp=None):
+    """全天日程，覆盖 first..last（含两端）"""
+    L = ["BEGIN:VEVENT", "UID:" + uid,
+         "DTSTAMP:" + (stamp or datetime.utcnow()).strftime("%Y%m%dT%H%M%SZ"),
+         "DTSTART;VALUE=DATE:" + first.strftime("%Y%m%d"),
+         "DTEND;VALUE=DATE:" + (last + timedelta(days=1)).strftime("%Y%m%d"),
+         "SUMMARY:" + esc(summary), "TRANSP:TRANSPARENT"]
+    if desc:
+        L.append("DESCRIPTION:" + esc(desc))
     L.append("END:VEVENT")
     return L
 
@@ -397,13 +420,46 @@ def event_uid(term, e, used):
     return uid
 
 
-def desired_events(parsed, start, alarm=15, with_room=True, progress=True, times=None, duration=DEFAULT_DURATION):
-    """返回 {uid: (vevent_lines, hash, end_datetime)}"""
+def desired_events(parsed, start, alarm=15, with_room=True, progress=True, times=None, duration=DEFAULT_DURATION,
+                   holidays=None, holiday_mode="skip"):
+    """返回 {uid: (vevent_lines, hash, end_datetime)}
+    holidays：sdust_sync.holidays.Holidays；holiday_mode：skip（放假的课不排）/ mark（照排，标题加【放假】）/ off（不处理）"""
     out, used = {}, set()
-    for e in build_events(parsed.courses, start, times, duration):
+    use = holidays is not None and holiday_mode in ("skip", "mark")
+    skip = set(holidays.off) if use and holiday_mode == "skip" else None
+    for e in build_events(parsed.courses, start, times, duration, skip_dates=skip):
         uid = event_uid(parsed.term, e, used)
-        v = vevent_lines(uid, title(e.course, with_room), e.start, e.end, description(e, progress), e.course.location, alarm)
+        name, desc = title(e.course, with_room), description(e, progress)
+        off = holidays.off.get(e.start.date()) if use else None
+        if off:  # 只有 mark 模式会走到这里
+            name, desc = "【放假】" + name, "当天放假：%s\n%s" % (off, desc)
+        v = vevent_lines(uid, name, e.start, e.end, desc, e.course.location, alarm)
         out[uid] = (v, content_hash(v), e.end)
+    if not use or not parsed.courses:
+        return out
+    # 学期范围内的放假、调休上班日，各加一条全天日程
+    first = monday_of(start)
+    last = first + timedelta(days=7 * max(w for c in parsed.courses for w in c.weeks) - 1)
+    seen = set()
+    for name, a, b in holidays.periods:
+        a2, b2 = max(a, first), min(b, last)
+        if a2 > b2 or (a2, b2, name) in seen:
+            continue
+        seen.add((a2, b2, name))
+        uid = "sdust-%s-off-%s" % (parsed.term, a2.strftime("%Y%m%d"))
+        if uid in out:
+            continue
+        days = (b2 - a2).days + 1
+        v = allday_lines(uid, "放假：%s" % name if days == 1 else "放假：%s（%d 天）" % (name, days), a2, b2,
+                         "这几天的课%s。数据来自国务院办公厅节假日安排或你在 holidays.json 里的补充。" %
+                         ("没有排进日历" if holiday_mode == "skip" else "标题前加了【放假】"))
+        out[uid] = (v, content_hash(v), datetime(b2.year, b2.month, b2.day, 23, 59))
+    for d, note in sorted(holidays.work.items()):
+        if first <= d <= last:
+            uid = "sdust-%s-work-%s" % (parsed.term, d.strftime("%Y%m%d"))
+            text = note if "补" in note and "调休" not in note else "%s：留意学校补课安排" % note
+            v = allday_lines(uid, text, d, d, "国家安排这天上班，学校通常会通知补哪天的课；日历里没有自动排课。")
+            out[uid] = (v, content_hash(v), datetime(d.year, d.month, d.day, 23, 59))
     return out
 
 

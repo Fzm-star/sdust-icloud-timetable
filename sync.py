@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 import xlrd
 
 from sdust_sync import timetable as T
+from sdust_sync.holidays import Holidays
 from sdust_sync.icloud import CalDAV, CalDAVError
 from sdust_sync.jw import JW, JWError, adjustment_key, describe_adjustment
 
@@ -355,7 +356,20 @@ def main():
         raise SystemExit("无法确定第 1 周日期，本次不改动日历")
     print("学期 %s，第 1 周从 %s 开始（%s），%d 条课程安排" % (term, start, "教务系统" if week1 else "估算", len(parsed.courses)))
 
-    desired = T.desired_events(parsed, start, alarm=alarm)
+    mode = (os.environ.get("HOLIDAY_MODE", "skip").strip() or "skip").lower()
+    hol = Holidays(os.path.join(os.path.dirname(os.path.abspath(__file__)), "holidays.json"))
+    if mode in ("skip", "mark"):
+        last_week = max(w for c in parsed.courses for w in c.weeks)
+        term_end = T.monday_of(start) + timedelta(days=7 * last_week - 1)
+        missing = hol.missing_years(T.monday_of(start), term_end)
+        if missing:
+            prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") else "提示："
+            print("%s还没有 %s 年的法定节假日数据（每年 11 月左右国务院公布），这部分日期按正常上课处理。" % (prefix, "、".join(map(str, missing))))
+        on_holiday = [e for e in T.build_events(parsed.courses, start) if e.start.date() in hol.off]
+        print("节假日：%s，学期内落在放假日的课 %d 节%s" % (
+            {"skip": "放假的课不排", "mark": "放假的课标注【放假】"}[mode], len(on_holiday),
+            "，已读取 holidays.json 的补充" if hol.extra_loaded else ""))
+    desired = T.desired_events(parsed, start, alarm=alarm, holidays=hol, holiday_mode=mode)
     print("应有日程 %d 个" % len(desired))
 
     cal = CalDAV(env_or_prompt("ICLOUD_USER", "Apple ID："), env_or_prompt("ICLOUD_APP_PASSWORD", "App 专用密码（不显示）：", secret=True))

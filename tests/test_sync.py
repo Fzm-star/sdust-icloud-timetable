@@ -210,6 +210,41 @@ def main():
     finally:
         sync.rows_from_xls, sync.CalDAV, sys.argv = orig_rows, orig_cal, orig_argv
 
+    # 节假日：第 18 周周五 = 2027-01-01 元旦
+    from sdust_sync.holidays import Holidays
+    fri = HDR + [["第一大节", "", "", "", "", "体育\n张老师;15-19周;1-2节\n讲课学时\nTY楼(JC区田径场)", "", ""]]
+    pf = T.parse_rows(fri)
+    h = Holidays()
+    plain = T.desired_events(pf, START)
+    skipd = T.desired_events(pf, START, holidays=h)
+    classes = {u: v for u, v in skipd.items() if "-off-" not in u and "-work-" not in u}
+    check("节假日：元旦那节体育不排，其余 4 节照排", len(plain) == 5 and len(classes) == 4
+          and not any("20270101T" in "".join(v[0]) for v in classes.values()))
+    check("节假日：进度按扣掉放假后重新计算（共 4 次）", all("共4次课" in "".join(v[0]).replace("\\", "") for v in classes.values()))
+    marks = {u: v for u, v in skipd.items() if "-off-" in u}
+    check("节假日：学期内的元旦加一条全天放假日程", any("SUMMARY:放假：元旦（3 天）" in v[0] and "DTSTART;VALUE=DATE:20270101" in v[0] for v in marks.values()))
+    marked = T.desired_events(pf, START, holidays=h, holiday_mode="mark")
+    check("节假日：mark 模式照排并标注【放假】", sum("SUMMARY:【放假】体育 - JC区田径场" in v[0] for v in marked.values()) == 1)
+    check("节假日：off 模式不处理", len(T.desired_events(pf, START, holidays=h, holiday_mode="off")) == 5)
+
+    # holidays.json 补充：学校额外停课一天、补课说明
+    jp = os.path.join(tmp, "holidays.json")
+    with open(jp, "w", encoding="utf-8") as f:
+        f.write('{"off": {"2026-12-25": "学校运动会停课"}, "work": {"2027-01-09": "补 1 月 1 日（周五）的课"}}')
+    h2 = Holidays(jp)
+    d2 = T.desired_events(pf, START, holidays=h2)
+    check("自定义补充：学校停课日也不排课", len([u for u in d2 if "-off-" not in u and "-work-" not in u]) == 3)
+    check("自定义补充：补课说明原样显示", any("SUMMARY:补 1 月 1 日（周五）的课" in v[0] for u, v in d2.items() if "-work-" in u))
+    check("缺数据提醒：学期跨到 2028 年时提示", h.missing_years(date(2027, 8, 30), date(2028, 1, 16)) == [2028])
+
+    # 同步：开启节假日后，未来放假日的课删除，已过去的不动
+    cal5, st5 = FakeCal(), {"events": {}, "notices": {"initialized_terms": [], "seen": []}}
+    sync.plan_and_apply(cal5, st5, plain, NOW, dry_run=False)
+    s = sync.plan_and_apply(cal5, st5, skipd, NOW, dry_run=False)
+    n_marks = len([u for u in skipd if "-off-" in u or "-work-" in u])  # 学期内：中秋、国庆、元旦 + 国庆两个调休上班日
+    check("同步：元旦那节从日历删除、放假和调休日程写入", s["deleted"] == 1 and s["created"] == n_marks == 5
+          and not any("20270101T" in ics for ics, _ in cal5.items.values()))
+
     # 生成的 ics 合规：每行不超过 75 字节
     ics = T.calendar_text([d0[next(iter(d0))][0]])
     check("ics：折行不超过 75 字节、CRLF 换行", max(len(l.encode()) for l in ics.split("\r\n")) <= 75 and "\n" not in ics.replace("\r\n", ""))

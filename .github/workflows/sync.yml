@@ -89,6 +89,7 @@ jobs:
           ICLOUD_APP_PASSWORD: ${{ secrets.ICLOUD_APP_PASSWORD }}
           CALENDAR_NAME: ${{ vars.CALENDAR_NAME || '课表' }}
           ALARM_MINUTES: ${{ vars.ALARM_MINUTES || '15' }}
+          HOLIDAY_MODE: ${{ vars.HOLIDAY_MODE || 'skip' }}
           PYTHONUNBUFFERED: "1"   # 日志实时显示，便于看出卡在哪一步
         run: python -u sync.py ${{ inputs.dry_run && '--dry-run' || '' }}
 
