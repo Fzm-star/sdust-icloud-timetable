@@ -77,6 +77,8 @@ jobs:
           [ -n "$STATE_KEY" ] || { echo "试运行且未设置 STATE_KEY：不读取同步记录"; exit 0; }
           openssl enc -d $OPENSSL_ARGS -in "$STATE_ENC" -out state/state.json -pass env:STATE_KEY \
             || { echo "::error::同步记录解密失败：STATE_KEY 和上次加密时用的不一致"; exit 1; }
+          # 记下校验和：运行后没变就不重新加密（每次加密的密文都不同，会产生无意义的提交）
+          sha256sum state/state.json > "$RUNNER_TEMP/state.sha256"
           echo "同步记录已解密"
 
       - name: 同步课表到 iCloud
@@ -103,6 +105,10 @@ jobs:
         run: |
           [ -f state/state.json ] || exit 0
           [ -n "$STATE_KEY" ] || { echo "::error::没有设置 STATE_KEY，不提交同步记录"; exit 1; }
+          if [ -f "$RUNNER_TEMP/state.sha256" ] && sha256sum --check --status "$RUNNER_TEMP/state.sha256"; then
+            echo "同步记录没有变化，不重新加密、不提交"
+            exit 0
+          fi
           openssl enc $OPENSSL_ARGS -in state/state.json -out "$STATE_ENC" -pass env:STATE_KEY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

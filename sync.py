@@ -108,6 +108,33 @@ def save_state(path, s):
     os.replace(tmp, path)
 
 
+def state_core(s):
+    """同步记录里除 last_run（每次运行都变）以外的部分，用来判断这次有没有真正的变化"""
+    return json.dumps({k: v for k, v in s.items() if k != "last_run"}, ensure_ascii=False, sort_keys=True)
+
+
+HEARTBEAT_DAYS = 30
+
+
+def save_if_changed(path, s, baseline, last_run):
+    """只有日程、提醒、课表、成绩等记录真的变了才写文件（连同 last_run）；
+    没变就不动文件，工作流也就不会产生“更新同步记录”的提交。返回是否写了。
+    例外：距上次保存超过 HEARTBEAT_DAYS 天时照样保存一次——公开仓库 60 天没有活动，GitHub 会自动停用定时任务"""
+    if state_core(s) == baseline and os.path.exists(path):
+        try:
+            prev = datetime.strptime((s.get("last_run") or {}).get("time", ""), "%Y-%m-%d %H:%M")
+            stale = datetime.strptime(last_run["time"], "%Y-%m-%d %H:%M") - prev >= timedelta(days=HEARTBEAT_DAYS)
+        except (ValueError, KeyError, TypeError):
+            stale = True
+        if not stale:
+            print("同步记录没有变化，不保存（本次结果见上方日志）")
+            return False
+        print("同步记录没有变化，但距上次保存已超过 %d 天，保存一次（避免 GitHub 停用长期没有提交的仓库的定时任务）" % HEARTBEAT_DAYS)
+    s["last_run"] = last_run
+    save_state(path, s)
+    return True
+
+
 def rows_from_xls(raw):
     sh = xlrd.open_workbook(file_contents=raw).sheet_by_index(0)
     return [[(None if v == "" else v) for v in sh.row_values(r)] for r in range(sh.nrows)]
@@ -432,6 +459,7 @@ def main():
     if grade_mode not in G.MODES:
         grade_mode = "detail"
     state = load_state(args.state)
+    baseline = state_core(state)
     now = now_bj()
     print("运行时间（北京时间）：%s%s" % (now.strftime("%Y-%m-%d %H:%M"), "，试运行模式" if args.dry_run else ""))
 
@@ -463,8 +491,8 @@ def main():
             if g_new:
                 print("成绩提醒：%d 条（新公布 %d 门）" % (g_sent, g_new))
         if not args.dry_run:
-            state["last_run"] = {"time": now.strftime("%Y-%m-%d %H:%M"), "term": term, "skipped": "没有课程", "grades": g_sent}
-            save_state(args.state, state)
+            save_if_changed(args.state, state, baseline,
+                            {"time": now.strftime("%Y-%m-%d %H:%M"), "term": term, "skipped": "没有课程", "grades": g_sent})
         return
     start = week1 or T.guess_start(term)
     if not start:
@@ -528,9 +556,9 @@ def main():
         print("提示：有 %d 节你在手机上改过的课，教务系统里也变了，程序没有覆盖。" % stats["conflicts"])
 
     if not args.dry_run:
-        state["last_run"] = {"time": now.strftime("%Y-%m-%d %H:%M"), "term": term, "events": len(desired), "exams": n_exams,
-                             "stats": stats, "notices": sent, "changes": changed, "grades": g_sent}
-        save_state(args.state, state)
+        save_if_changed(args.state, state, baseline,
+                        {"time": now.strftime("%Y-%m-%d %H:%M"), "term": term, "events": len(desired), "exams": n_exams,
+                         "stats": stats, "notices": sent, "changes": changed, "grades": g_sent})
     if stats["failed"]:
         sys.exit(1)
 

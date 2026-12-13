@@ -260,7 +260,32 @@ def main():
     test_exams(base)
     test_changes(base)
     test_grades()
+    test_save_if_changed()
     print("全部通过")
+
+
+def test_save_if_changed():
+    import json
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "state", "state.json")
+        st = sync.load_state(path)
+        base = sync.state_core(st)
+        check("保存：文件还不存在时照样写", sync.save_if_changed(path, st, base, {"time": "2026-12-01 07:00"}) and os.path.exists(path))
+        raw = open(path, "rb").read()
+        st = sync.load_state(path)
+        base = sync.state_core(st)
+        check("保存：只有 last_run 会变时不写文件", not sync.save_if_changed(path, st, base, {"time": "2026-12-30 19:00"})
+              and open(path, "rb").read() == raw)
+        st = sync.load_state(path)
+        check("保存：超过 30 天没保存时照样保存一次", sync.save_if_changed(path, st, sync.state_core(st), {"time": "2026-12-31 07:00"})
+              and json.load(open(path, encoding="utf-8"))["last_run"]["time"] == "2026-12-31 07:00")
+        st = sync.load_state(path)
+        base = sync.state_core(st)
+        st["events"]["sdust-x"] = {"hash": "h", "etag": "e", "end": "20270101T0800"}
+        check("保存：记录真变了才写，连同 last_run", sync.save_if_changed(path, st, base, {"time": "2026-12-31 19:00"})
+              and json.load(open(path, encoding="utf-8"))["last_run"] == {"time": "2026-12-31 19:00"})
 
 
 def grade_row(gid, name, score, term="2026-2027-1", kind="正常考试"):
