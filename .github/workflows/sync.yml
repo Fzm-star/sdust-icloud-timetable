@@ -28,16 +28,40 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: 检查配置
+        id: cfg
+        env:
+          HAS_JW: ${{ secrets.JW_USER != '' && secrets.JW_PASS != '' }}
+          HAS_ICLOUD: ${{ secrets.ICLOUD_USER != '' && secrets.ICLOUD_APP_PASSWORD != '' }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$HAS_JW" = "true" ] && [ "$HAS_ICLOUD" = "true" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = "schedule" ]; then
+            # 模板仓库本身、或还没填好 Secrets 的仓库：定时任务安静跳过，不发失败邮件
+            echo "::notice::还没有配置 Secrets，本次定时同步跳过。配置方法见 README。"
+            exit 0
+          fi
+          echo "::error::请先在 Settings → Secrets and variables → Actions 里添加 JW_USER、JW_PASS、ICLOUD_USER、ICLOUD_APP_PASSWORD（见 README）。"
+          exit 1
+
       - uses: actions/checkout@v5
+        if: steps.cfg.outputs.ok == 'true'
 
       - uses: actions/setup-python@v6
+        if: steps.cfg.outputs.ok == 'true'
         with:
           python-version: "3.12"
 
       - name: 安装依赖
+        if: steps.cfg.outputs.ok == 'true'
         run: pip install -r requirements.txt
 
       - name: 解密同步记录
+        if: steps.cfg.outputs.ok == 'true'
         env:
           STATE_KEY: ${{ secrets.STATE_KEY }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
@@ -56,6 +80,7 @@ jobs:
           echo "同步记录已解密"
 
       - name: 同步课表到 iCloud
+        if: steps.cfg.outputs.ok == 'true'
         timeout-minutes: 15
         env:
           JW_USER: ${{ secrets.JW_USER }}
@@ -68,7 +93,7 @@ jobs:
         run: python -u sync.py ${{ inputs.dry_run && '--dry-run' || '' }}
 
       - name: 加密并保存同步记录
-        if: ${{ always() && !inputs.dry_run }}
+        if: ${{ always() && steps.cfg.outputs.ok == 'true' && !inputs.dry_run }}
         env:
           STATE_KEY: ${{ secrets.STATE_KEY }}
         run: |

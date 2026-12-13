@@ -45,7 +45,7 @@ flowchart LR
 
 ## 日常使用
 
-- **查看运行情况**：仓库 → Actions。运行失败时 GitHub 会发邮件给你。
+- **查看运行情况**：仓库 → Actions。运行失败时 GitHub 会发邮件给你。还没填好 Secrets 时，定时任务会安静跳过，不会发失败邮件。
 - **暂停同步**：Actions →“同步课表”→ 右上角 ··· → Disable workflow。
 - **改了密码**：改教务系统密码后更新 `JW_PASS`。改 Apple ID 密码会让所有 App 专用密码失效，需要重新生成并更新 `ICLOUD_APP_PASSWORD`。
 - **从头再来**：删掉 iPhone 上的“课表”日历重新建一个，并删除仓库里的 `state/state.json.enc`，下次运行会重新写入全部课程。
