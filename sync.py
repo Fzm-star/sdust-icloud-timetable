@@ -20,7 +20,7 @@ SDUST 课表 → iCloud 日历 自动同步
 可选：CALENDAR_NAME（默认 课表）、ALARM_MINUTES（默认 15，0 为不提醒）
       EXAMS（默认 on，off 为不同步考试）、EXAM_ALARMS（考试提前几分钟提醒，逗号分隔，默认 1440,60）
 
-用法：python sync.py [--dry-run] [--state state/state.json]
+用法：python sync.py [--dry-run] [--state state/state.json] [--holidays holidays.json]
 """
 import argparse
 import getpass
@@ -370,6 +370,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="只计算要做的改动，不写入日历、不保存状态")
     ap.add_argument("--state", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "state.json"))
+    ap.add_argument("--holidays", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "holidays.json"),
+                    help="学校额外停课、补课说明的文件（默认与本程序同目录的 holidays.json，没有也可以）")
     ap.add_argument("--xls", help="调试用：用本地 xls 代替从教务系统下载（不读取调停课）")
     args = ap.parse_args()
 
@@ -414,7 +416,7 @@ def main():
     print("学期 %s，第 1 周从 %s 开始（%s），%d 条课程安排" % (term, start, "教务系统" if week1 else "估算", len(parsed.courses)))
 
     mode = (os.environ.get("HOLIDAY_MODE", "skip").strip() or "skip").lower()
-    hol = Holidays(os.path.join(os.path.dirname(os.path.abspath(__file__)), "holidays.json"))
+    hol = Holidays(args.holidays)
     if mode in ("skip", "mark"):
         last_week = max(w for c in parsed.courses for w in c.weeks)
         term_end = T.monday_of(start) + timedelta(days=7 * last_week - 1)
