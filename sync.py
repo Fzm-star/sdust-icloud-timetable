@@ -4,7 +4,8 @@ SDUST 课表 → iCloud 日历 自动同步
 每次运行：
   1. 登录教务系统，下载当前学期课表，读出第 1 周日期和调停课记录；
   2. 把每一次课写进 iCloud 里指定的日历（默认“课表”）：新增、更新、删除；
-  3. 发现新的调停课记录时，在日历里加一条带提醒的“调课提醒”。
+  3. 发现新的调停课记录时，在日历里加一条带提醒的“调课提醒”；
+  4. 读取考试安排，把每场考试写进同一个日历（考场、座位号写在标题和备注里，默认提前一天和一小时提醒）。
 
 保护规则：
   - 只管理本程序创建的日程（文件名以 sdust- 开头），不碰日历里的其他内容；
@@ -16,6 +17,7 @@ SDUST 课表 → iCloud 日历 自动同步
   JW_USER、JW_PASS              教务系统账号、密码
   ICLOUD_USER、ICLOUD_APP_PASSWORD   Apple ID、App 专用密码
 可选：CALENDAR_NAME（默认 课表）、ALARM_MINUTES（默认 15，0 为不提醒）
+      EXAMS（默认 on，off 为不同步考试）、EXAM_ALARMS（考试提前几分钟提醒，逗号分隔，默认 1440,60）
 
 用法：python sync.py [--dry-run] [--state state/state.json]
 """
@@ -31,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 
 import xlrd
 
+from sdust_sync import exams as X
 from sdust_sync import timetable as T
 from sdust_sync.holidays import Holidays
 from sdust_sync.icloud import CalDAV, CalDAVError
@@ -129,7 +132,7 @@ def notice_time(now):
     return t
 
 
-def fetch_school(user, pwd):
+def fetch_school(user, pwd, want_exams=True):
     jw = JW()
     stage("登录教务系统")
     jw.login(user, pwd)
@@ -148,14 +151,22 @@ def fetch_school(user, pwd):
         except JWError as e:
             print("警告：读取调停课记录失败（%s），本次不发调课提醒" % e)
             adjust = None
+        exams = None
+        if want_exams:
+            try:
+                stage("读取考试安排")
+                exams = jw.exams(term)
+            except JWError as e:
+                print("警告：读取考试安排失败（%s），本次不改动日历里的考试" % e)
     finally:
         stage("退出教务系统")
         jw.logout()
-    return term, week1, raw, adjust
+    return term, week1, raw, adjust, exams
 
 
-def plan_and_apply(cal, state, desired, now, dry_run):
-    """核心同步。返回统计数字。"""
+def plan_and_apply(cal, state, desired, now, dry_run, protect=None):
+    """核心同步。返回统计数字。
+    protect(uid) 为真的日程即使不在 desired 里也不删除、不停止跟踪（比如这次没取到考试安排）"""
     stats = dict(created=0, updated=0, adopted=0, deleted=0, unchanged=0, kept_user=0, kept_past=0, conflicts=0, failed=0, refreshed=0)
     fields = {"system": {}, "user": {}}  # 只记字段名，用于日志说明
     server = cal.list_etags()
@@ -238,7 +249,7 @@ def plan_and_apply(cal, state, desired, now, dry_run):
             print("警告：写入失败 HTTP %s" % code)
 
     # 2) 不再存在的课（只处理本程序记录过的）
-    gone = [u for u in list(events) if u not in desired and not u.startswith("sdust-notice-")]
+    gone = [u for u in list(events) if u not in desired and not u.startswith("sdust-notice-") and not (protect and protect(u))]
     deletable = [u for u in gone if server.get(u) and not events[u].get("user_changed")
                  and server.get(u) == events[u].get("etag") and events[u].get("end", "") >= end_str(now)]
     managed = len([u for u in events if not u.startswith("sdust-notice-")])
@@ -322,6 +333,8 @@ def main():
         start_watchdog(WATCHDOG_MINUTES)
     cal_name = os.environ.get("CALENDAR_NAME", "课表").strip() or "课表"
     alarm = int(os.environ.get("ALARM_MINUTES", "15") or 0)
+    want_exams = os.environ.get("EXAMS", "on").strip().lower() not in ("off", "0", "no", "false")
+    exam_alarms = X.parse_alarms(os.environ.get("EXAM_ALARMS", "1440,60"))
     state = load_state(args.state)
     now = now_bj()
     print("运行时间（北京时间）：%s%s" % (now.strftime("%Y-%m-%d %H:%M"), "，试运行模式" if args.dry_run else ""))
@@ -329,11 +342,11 @@ def main():
     if args.xls:
         with open(args.xls, "rb") as f:
             raw = f.read()
-        term, week1, adjust = None, None, None
+        term, week1, adjust, exams = None, None, None, None
     else:
         user = env_or_prompt("JW_USER", "教务系统账号：")
         pwd = env_or_prompt("JW_PASS", "教务系统密码（不显示）：", secret=True)
-        term, week1, raw, adjust = fetch_school(user, pwd)
+        term, week1, raw, adjust, exams = fetch_school(user, pwd, want_exams=want_exams)
         pwd = None
 
     rows = rows_from_xls(raw)
@@ -370,6 +383,17 @@ def main():
             {"skip": "放假的课不排", "mark": "放假的课标注【放假】"}[mode], len(on_holiday),
             "，已读取 holidays.json 的补充" if hol.extra_loaded else ""))
     desired = T.desired_events(parsed, start, alarm=alarm, holidays=hol, holiday_mode=mode)
+    n_exams = 0
+    if exams is not None:
+        exam_events, bad = X.desired_exams(exams, term, exam_alarms)
+        n_exams = len(exam_events)
+        desired.update(exam_events)
+        print("考试安排：%d 场%s" % (n_exams, "（还没公布，或本学期考试已结束）" if not exams else ""))
+        if bad:
+            prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") else "警告："
+            print("%s有 %d 场考试的时间认不出来，没有写进日历。时间格式（数字已换成 9）：%s" % (prefix, len(bad), "；".join(sorted(set(bad)))))
+    # 没取到考试安排，或列表是空的（考前还没公布、考后被清掉）：日历里已有的考试保持原样
+    keep_exams = X.is_exam_uid if (exams is None or not exams) else None
     print("应有日程 %d 个" % len(desired))
 
     cal = CalDAV(env_or_prompt("ICLOUD_USER", "Apple ID："), env_or_prompt("ICLOUD_APP_PASSWORD", "App 专用密码（不显示）：", secret=True))
@@ -377,7 +401,7 @@ def main():
     stage("连接 iCloud 并查找日历")
     cal.find_calendar(cal_name)
     stage("同步日程")
-    stats = plan_and_apply(cal, state, desired, now, args.dry_run)
+    stats = plan_and_apply(cal, state, desired, now, args.dry_run, protect=keep_exams)
     stage("检查调课提醒")
     sent = handle_notices(cal, state, term, adjust, now, args.dry_run)
     print("iCloud 同步用时 %.0f 秒" % (time.time() - t0))
@@ -394,7 +418,8 @@ def main():
         print("提示：有 %d 节你在手机上改过的课，教务系统里也变了，程序没有覆盖。" % stats["conflicts"])
 
     if not args.dry_run:
-        state["last_run"] = {"time": now.strftime("%Y-%m-%d %H:%M"), "term": term, "events": len(desired), "stats": stats, "notices": sent}
+        state["last_run"] = {"time": now.strftime("%Y-%m-%d %H:%M"), "term": term, "events": len(desired), "exams": n_exams,
+                             "stats": stats, "notices": sent}
         save_state(args.state, state)
     if stats["failed"]:
         sys.exit(1)

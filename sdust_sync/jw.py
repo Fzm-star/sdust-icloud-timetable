@@ -157,6 +157,20 @@ class JW:
             raise JWError("调停课接口返回的不是 JSON")
         return data.get("data") or []
 
+    def exams(self, term):
+        """考试安排（我的考试 → 考试安排查询）。页面用 layui 表格以 GET 加 pageNum/pageSize 取 JSON；
+        不带分页参数会得到旧版空页面。xqlb 留空即期初、期中、期末全部"""
+        q = urllib.parse.urlencode({"pageNum": 1, "pageSize": 200, "xnxqid": term, "xqlb": ""})
+        _, ct, raw = self._req("/jsxsd/xsks/xsksap_list?" + q, referer=BASE + "/jsxsd/xsks/xsksap_query")
+        try:
+            data = json.loads(self._text(raw, ct))
+        except ValueError:
+            raise JWError("考试安排接口返回的不是 JSON")
+        if not isinstance(data, dict) or data.get("code") not in (0, "0", None):
+            raise JWError("考试安排接口返回异常：%s" % str(data.get("msg") if isinstance(data, dict) else "")[:60])
+        rows = data.get("data") or []
+        return [r for r in rows if isinstance(r, dict)]
+
     def logout(self):
         try:
             self._req("/jsxsd/xk/LoginToXk?method=exit", retries=0)

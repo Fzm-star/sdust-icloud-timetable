@@ -248,7 +248,76 @@ def main():
     # 生成的 ics 合规：每行不超过 75 字节
     ics = T.calendar_text([d0[next(iter(d0))][0]])
     check("ics：折行不超过 75 字节、CRLF 换行", max(len(l.encode()) for l in ics.split("\r\n")) <= 75 and "\n" not in ics.replace("\r\n", ""))
+
+    test_exams(base)
     print("全部通过")
+
+
+def exam_row(name, when, room="J7-115", seat="12", kch="X001"):
+    return {"kskcmc": name, "kssj": when, "js_mc": room, "zwh": seat, "kch": kch, "ksxq": "示例校区",
+            "zkzh": "", "ksccmc": "第1场", "jsxm": "王老师", "bzywmc": ""}
+
+
+def test_exams(base):
+    from sdust_sync import exams as X
+
+    # 时间解析：几种常见写法
+    D = datetime
+    cases = {
+        "2027-01-05 08:00~10:00": (D(2027, 1, 5, 8, 0), D(2027, 1, 5, 10, 0)),
+        "2027-01-05 08:00-2027-01-05 10:00": (D(2027, 1, 5, 8, 0), D(2027, 1, 5, 10, 0)),
+        "2027年1月5日 8:00至9:30": (D(2027, 1, 5, 8, 0), D(2027, 1, 5, 9, 30)),
+        "2027-01-05(星期二) 14:00-16:00": (D(2027, 1, 5, 14, 0), D(2027, 1, 5, 16, 0)),
+        "2027-01-05 08:00": (D(2027, 1, 5, 8, 0), D(2027, 1, 5, 10, 0)),
+    }
+    check("考试：时间写法都能认出", all(X.parse_time(k) == v for k, v in cases.items()))
+    check("考试：认不出的返回 None", X.parse_time("待定") is None and X.parse_time("") is None and X.parse_time(None) is None
+          and X.parse_time("2027-01-05 10:00~08:00") is None)
+    check("考试：提醒设置", X.parse_alarms("1440,60") == (1440, 60) and X.parse_alarms("0") == () and X.parse_alarms("") == ())
+
+    rows_a = [exam_row("高等数学", "2027-01-05 08:00~10:00"), exam_row("大学英语", "2027-01-07 14:00~16:00", "J7-309", "3", "X002"),
+              exam_row("电路", "时间待定", kch="X003")]
+    ex, bad = X.desired_exams(rows_a, "2026-2027-1")
+    check("考试：认出 2 场，1 场时间待定（日志只给格式）", len(ex) == 2 and bad == ["时间待定"])
+    check("考试：日志里的格式不含数字", X.mask("2027-01-05 08:00") == "9999-99-99 99:99")
+    v = ex[next(u for u in ex if any("高等数学" in x for x in ex[u][0]))][0]
+    check("考试：标题含考场和座位号", "SUMMARY:考试：高等数学 J7-115 座位12" in v)
+    check("考试：两个提醒（提前一天、一小时）", "TRIGGER:-PT1440M" in v and "TRIGGER:-PT60M" in v and v[-1] == "END:VEVENT")
+    check("考试：备注里有座位号和来源", any(x.startswith("DESCRIPTION:") and "座位号：12" in x for x in v))
+    check("考试：同一门课两场时 UID 不重复",
+          len(X.desired_exams([exam_row("物理", "2026-11-01 08:00~10:00"), exam_row("物理", "2027-01-09 08:00~10:00")], "t")[0]) == 2)
+
+    # 同步流程
+    d_base, _ = desired_of(base)
+    cal, st = FakeCal(), {"events": {}, "notices": {"initialized_terms": [], "seen": []}}
+    past = exam_row("期中测验", "2026-11-20 08:00~10:00", kch="X009")
+
+    def go(rows, protect=None):
+        d = dict(d_base)
+        d.update(X.desired_exams(rows, "2026-2027-1")[0])
+        return sync.plan_and_apply(cal, st, d, NOW, dry_run=False, protect=protect)
+
+    s = go(rows_a + [past])
+    exams_in_cal = lambda: [u for u in cal.items if X.is_exam_uid(u)]  # noqa: E731
+    check("考试同步：3 场写进日历", s["created"] == 40 + 3 and len(exams_in_cal()) == 3)
+
+    s = go([], protect=X.is_exam_uid)
+    check("考试同步：列表为空时不删已有考试", s["deleted"] == 0 and len(exams_in_cal()) == 3
+          and len([u for u in st["events"] if X.is_exam_uid(u)]) == 3)
+
+    moved = [exam_row("高等数学", "2027-01-06 08:00~10:00", "J7-201", "5")]
+    uid_math = next(u for u in exams_in_cal() if "高等数学" in cal.items[u][0])
+    s = go(moved + [past])
+    check("考试同步：改时间考场原地更新，撤掉的未来考试删除，已考完的保留",
+          s["updated"] == 1 and s["deleted"] == 1 and uid_math in cal.items and "20270106T080000" in cal.items[uid_math][0]
+          and not any("大学英语" in cal.items[u][0] for u in exams_in_cal()) and any("期中测验" in cal.items[u][0] for u in exams_in_cal()))
+
+    s = go(moved)
+    check("考试同步：已考完的从记录里消失也不删", s["deleted"] == 0 and any("期中测验" in cal.items[u][0] for u in exams_in_cal()))
+
+    cal.user_edit(uid_math)
+    s = go([exam_row("高等数学", "2027-01-08 08:00~10:00")])
+    check("考试同步：你改过的考试不再覆盖", s["kept_user"] >= 1 and "20270106T080000" in cal.items[uid_math][0])
 
 
 if __name__ == "__main__":
