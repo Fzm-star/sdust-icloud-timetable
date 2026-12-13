@@ -259,7 +259,40 @@ def main():
 
     test_exams(base)
     test_changes(base)
+    test_grades()
     print("全部通过")
+
+
+def grade_row(gid, name, score, term="2026-2027-1", kind="正常考试"):
+    return {"cj0708id": gid, "kc_mc": name, "zcjstr": score, "jd": "4.0", "xf": "3", "xnxqid": term, "ksxz": kind, "kch": "X" + gid}
+
+
+def test_grades():
+    from sdust_sync import grades as G
+
+    old = [grade_row("A1", "高等数学", "92", "2025-2026-2"), grade_row("A2", "大学英语", "良", "2025-2026-2")]
+    t, body = G.describe([grade_row("B1", "电路", "88"), grade_row("B2", "线性代数", "及格", kind="补考一")])
+    check("成绩：标题和正文", t == "成绩公布：电路 等 2 门" and "电路（2026-2027-1）：成绩 88，绩点 4.0，学分 3" in body
+          and "线性代数（2026-2027-1）：补考一，成绩 及格" in body)
+    t, body = G.describe([grade_row("B1", "电路", "88")], mode="name")
+    check("成绩：name 模式不写分数", t == "成绩公布：电路" and "88" not in body and "绩点" not in body)
+    check("成绩：没有编号时用学期+课程+考试性质", G.record_key({"xnxqid": "t", "kch": "1", "kc_mc": "a", "ksxz": "补考一"}) == "t|1|a|补考一")
+
+    cal, st = FakeCal(), {"events": {}}
+    notes = lambda: [u for u in cal.items if u.startswith("sdust-notice-grade-")]  # noqa: E731
+    check("成绩：查询失败或关闭时不动记录", sync.handle_grades(cal, st, None, NOW, False) == (0, 0)
+          and sync.handle_grades(cal, st, old, NOW, False, mode="off") == (0, 0) and "grades_seen" not in st)
+    n = sync.handle_grades(cal, st, old, NOW, False)
+    check("成绩：首次只登记，不提醒，记录里没有分数", n == (0, 0) and not notes() and st["grades_seen"] == ["A1", "A2"])
+    check("成绩：没有新成绩不提醒", sync.handle_grades(cal, st, old, NOW, False) == (0, 0) and not notes())
+    new = old + [grade_row("B1", "电路", "88")]
+    check("成绩：试运行不写入、不登记", sync.handle_grades(cal, st, new, NOW, True) == (1, 1) and not notes() and len(st["grades_seen"]) == 2)
+    n = sync.handle_grades(cal, st, new, NOW, False)
+    v = cal.items[notes()[0]][0] if notes() else ""
+    check("成绩：新成绩写入 1 条带提醒的日程", n == (1, 1) and len(notes()) == 1 and "SUMMARY:成绩公布：电路" in v and "TRIGGER:PT0M" in v
+          and st["grades_seen"] == ["A1", "A2", "B1"])
+    check("成绩：查询为空时不动记录", sync.handle_grades(cal, st, [], NOW, False) == (0, 0) and len(st["grades_seen"]) == 3)
+    check("成绩：恢复后不重复提醒", sync.handle_grades(cal, st, new, NOW, False) == (0, 0) and len(notes()) == 1)
 
 
 def test_changes(base):

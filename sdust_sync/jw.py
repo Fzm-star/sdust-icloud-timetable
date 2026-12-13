@@ -171,6 +171,20 @@ class JW:
         rows = data.get("data") or []
         return [r for r in rows if isinstance(r, dict)]
 
+    def grades(self):
+        """全部学期的课程成绩。参数照“课程成绩查询”页面点“查询”时发送的：只勾“显示补重成绩”、显示全部成绩；
+        “仅显示辅修”“仅显示不及格”不勾时不能带上这两个参数，否则查不到"""
+        q = urllib.parse.urlencode({"kksj": "", "kcxz": "", "kcsx": "", "kcmc": "", "xsfs": "all", "sfxsbcxq": "1",
+                                    "pageNum": 1, "pageSize": 1000})
+        _, ct, raw = self._req("/jsxsd/kscj/cjcx_list?" + q, referer=BASE + "/jsxsd/kscj/cjcx_frm")
+        try:
+            data = json.loads(self._text(raw, ct))
+        except ValueError:
+            raise JWError("成绩接口返回的不是 JSON")
+        if not isinstance(data, dict) or data.get("code") not in (0, "0", None):
+            raise JWError("成绩接口返回异常：%s" % str(data.get("msg") if isinstance(data, dict) else "")[:60])
+        return [r for r in (data.get("data") or []) if isinstance(r, dict)]
+
     def logout(self):
         try:
             self._req("/jsxsd/xk/LoginToXk?method=exit", retries=0)

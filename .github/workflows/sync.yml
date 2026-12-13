@@ -92,6 +92,7 @@ jobs:
           HOLIDAY_MODE: ${{ vars.HOLIDAY_MODE || 'skip' }}
           EXAMS: ${{ vars.EXAMS || 'on' }}
           EXAM_ALARMS: ${{ vars.EXAM_ALARMS || '1440,60' }}
+          GRADE_NOTICE: ${{ vars.GRADE_NOTICE || 'detail' }}
           PYTHONUNBUFFERED: "1"   # 日志实时显示，便于看出卡在哪一步
         run: python -u sync.py ${{ inputs.dry_run && '--dry-run' || '' }}
 
