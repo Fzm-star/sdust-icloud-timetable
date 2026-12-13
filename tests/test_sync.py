@@ -183,6 +183,33 @@ def main():
     s = sync.plan_and_apply(cal4, st4, d, NOW, dry_run=True)
     check("试运行：只计数，不写入", s["created"] == 40 and not cal4.items and not st4["events"])
 
+    # 假期 / 课表还没排：安静跳过；格式变了：报错
+    vacation = HDR + [[s, "", "", "", "", "", "", ""] for s in ["第一大节", "第二大节", "第三大节", "第四大节", "第五大节"]]
+    tiny = [["山东科技大学 学生个人课表"], ["学年学期：2026-2027-2"]]
+    garbage = [["标题"]] + [["新格式第%d行" % i, "内容", "内容"] for i in range(10)]
+    st_of = lambda r: sync.check_timetable(T.parse_rows(r), r)[0]
+    check("课表判断：正常课表 → 同步", st_of(base) == "ok")
+    check("课表判断：有表头但没课（假期）→ 跳过", st_of(vacation) == "empty")
+    check("课表判断：几乎空白的表 → 跳过", st_of(tiny) == "empty")
+    check("课表判断：有内容却认不出表头（格式变了）→ 报错", st_of(garbage) == "error")
+
+    # 主程序整体：假期课表应正常结束、不连 iCloud、记录跳过原因
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    state_path = os.path.join(tmp, "state.json")
+    fake_xls = os.path.join(tmp, "x.xls")
+    open(fake_xls, "wb").write(b"fake")
+    orig_rows, orig_cal, orig_argv = sync.rows_from_xls, sync.CalDAV, sys.argv
+    try:
+        sync.rows_from_xls = lambda raw: vacation
+        sync.CalDAV = lambda *a, **k: (_ for _ in ()).throw(AssertionError("假期不应连接 iCloud"))
+        sys.argv = ["sync.py", "--xls", fake_xls, "--state", state_path]
+        sync.main()
+        saved = sync.load_state(state_path)
+        check("主程序：假期课表正常结束、不连 iCloud、记下跳过原因", saved.get("last_run", {}).get("skipped") == "没有课程")
+    finally:
+        sync.rows_from_xls, sync.CalDAV, sys.argv = orig_rows, orig_cal, orig_argv
+
     # 生成的 ics 合规：每行不超过 75 字节
     ics = T.calendar_text([d0[next(iter(d0))][0]])
     check("ics：折行不超过 75 字节、CRLF 换行", max(len(l.encode()) for l in ics.split("\r\n")) <= 75 and "\n" not in ics.replace("\r\n", ""))

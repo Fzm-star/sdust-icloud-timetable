@@ -104,6 +104,19 @@ def rows_from_xls(raw):
     return [[(None if v == "" else v) for v in sh.row_values(r)] for r in range(sh.nrows)]
 
 
+def check_timetable(parsed, rows):
+    """判断课表能不能用来同步：
+    ok    —— 有课，正常同步
+    empty —— 表格正常但没有课（假期、新学期课表还没排）：安静跳过，不算失败
+    error —— 表格看起来有内容却解析不出来（多半是教务系统改了格式）：报错，让人来看"""
+    if parsed.courses:
+        return "ok", ""
+    filled = sum(1 for r in rows if any(c not in (None, "") and str(c).strip() for c in (r or [])))
+    if not parsed.error or filled <= 3:
+        return "empty", "课表里暂时没有课程（可能是假期，或新学期课表还没排）"
+    return "error", "课表解析失败（%s），可能是教务系统改了导出格式" % parsed.error
+
+
 def notice_time(now):
     """提醒时间：至少留 5 分钟给手机同步，再取整到 5 分钟；深夜改到第二天 07:30"""
     t = (now + timedelta(minutes=10)).replace(second=0, microsecond=0)
@@ -322,11 +335,21 @@ def main():
         term, week1, raw, adjust = fetch_school(user, pwd)
         pwd = None
 
-    parsed = T.parse_rows(rows_from_xls(raw))
+    rows = rows_from_xls(raw)
+    parsed = T.parse_rows(rows)
     term = term or parsed.term
     parsed.term = term
-    if parsed.error or not parsed.courses:
-        raise SystemExit("课表解析失败或没有课程（%s），本次不改动日历" % (parsed.error or "0 门课"))
+    status, why = check_timetable(parsed, rows)
+    if status == "error":
+        raise SystemExit("%s，本次不改动日历" % why)
+    if status == "empty":
+        # 假期里每天都会走到这里：不算失败，不发失败邮件，日历保持原样
+        prefix = "::notice::" if os.environ.get("GITHUB_ACTIONS") else ""
+        print("%s学期 %s：%s。本次跳过，不改动日历。" % (prefix, term, why))
+        if not args.dry_run:
+            state["last_run"] = {"time": now.strftime("%Y-%m-%d %H:%M"), "term": term, "skipped": "没有课程"}
+            save_state(args.state, state)
+        return
     start = week1 or T.guess_start(term)
     if not start:
         raise SystemExit("无法确定第 1 周日期，本次不改动日历")
