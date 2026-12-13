@@ -1,0 +1,85 @@
+name: 同步课表
+
+on:
+  schedule:
+    - cron: "0 23 * * *"   # 北京时间每天 07:00
+    - cron: "0 11 * * *"   # 北京时间每天 19:00
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只试运行（不写入日历、不保存记录）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: timetable-sync
+  cancel-in-progress: false
+
+env:
+  # 同步记录（含课程、教师、上课时间）只以加密形式提交，见 README“隐私设计”
+  STATE_ENC: state/state.json.enc
+  OPENSSL_ARGS: -aes-256-cbc -pbkdf2 -iter 200000 -salt
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 解密同步记录
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: |
+          if [ -z "$STATE_KEY" ] && [ -z "$DRY_RUN" ]; then
+            echo "::error::没有设置 STATE_KEY。为了不把课表明文提交到仓库，请先在 Secrets 里添加它（见 README）。"
+            exit 1
+          fi
+          if [ ! -f "$STATE_ENC" ]; then
+            echo "还没有同步记录（首次运行）"
+            exit 0
+          fi
+          [ -n "$STATE_KEY" ] || { echo "试运行且未设置 STATE_KEY：不读取同步记录"; exit 0; }
+          openssl enc -d $OPENSSL_ARGS -in "$STATE_ENC" -out state/state.json -pass env:STATE_KEY \
+            || { echo "::error::同步记录解密失败：STATE_KEY 和上次加密时用的不一致"; exit 1; }
+          echo "同步记录已解密"
+
+      - name: 同步课表到 iCloud
+        timeout-minutes: 15
+        env:
+          JW_USER: ${{ secrets.JW_USER }}
+          JW_PASS: ${{ secrets.JW_PASS }}
+          ICLOUD_USER: ${{ secrets.ICLOUD_USER }}
+          ICLOUD_APP_PASSWORD: ${{ secrets.ICLOUD_APP_PASSWORD }}
+          CALENDAR_NAME: ${{ vars.CALENDAR_NAME || '课表' }}
+          ALARM_MINUTES: ${{ vars.ALARM_MINUTES || '15' }}
+          PYTHONUNBUFFERED: "1"   # 日志实时显示，便于看出卡在哪一步
+        run: python -u sync.py ${{ inputs.dry_run && '--dry-run' || '' }}
+
+      - name: 加密并保存同步记录
+        if: ${{ always() && !inputs.dry_run }}
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          [ -f state/state.json ] || exit 0
+          [ -n "$STATE_KEY" ] || { echo "::error::没有设置 STATE_KEY，不提交同步记录"; exit 1; }
+          openssl enc $OPENSSL_ARGS -in state/state.json -out "$STATE_ENC" -pass env:STATE_KEY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$STATE_ENC"
+          git diff --cached --quiet && exit 0
+          git commit -m "更新同步记录（已加密）"
+          # 运行期间仓库可能有新提交：先拉取再推送
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push

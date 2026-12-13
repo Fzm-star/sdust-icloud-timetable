@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.tmp
+*.xls
+*.xlsx
+.venv/
+# 明文同步记录绝不提交；仓库里只放加密后的 state/state.json.enc
+state/state.json

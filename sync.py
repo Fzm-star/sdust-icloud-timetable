@@ -1,0 +1,371 @@
+"""
+SDUST 课表 → iCloud 日历 自动同步
+
+每次运行：
+  1. 登录教务系统，下载当前学期课表，读出第 1 周日期和调停课记录；
+  2. 把每一次课写进 iCloud 里指定的日历（默认“课表”）：新增、更新、删除；
+  3. 发现新的调停课记录时，在日历里加一条带提醒的“调课提醒”。
+
+保护规则：
+  - 只管理本程序创建的日程（文件名以 sdust- 开头），不碰日历里的其他内容；
+  - 你在手机上改过或删过的课，程序以后不再改动它；
+  - 已经结束的课不再改动；
+  - 课表解析结果为空或一次要删太多时，停止删除并报错，避免误删。
+
+需要的环境变量（GitHub 里配置为 Secrets）：
+  JW_USER、JW_PASS              教务系统账号、密码
+  ICLOUD_USER、ICLOUD_APP_PASSWORD   Apple ID、App 专用密码
+可选：CALENDAR_NAME（默认 课表）、ALARM_MINUTES（默认 15，0 为不提醒）
+
+用法：python sync.py [--dry-run] [--state state/state.json]
+"""
+import argparse
+import getpass
+import hashlib
+import io
+import json
+import os
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+import xlrd
+
+from sdust_sync import timetable as T
+from sdust_sync.icloud import CalDAV, CalDAVError
+from sdust_sync.jw import JW, JWError, adjustment_key, describe_adjustment
+
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
+
+BJ = timezone(timedelta(hours=8))
+MAX_DELETE_RATIO = 0.3
+WATCHDOG_MINUTES = float(os.environ.get("WATCHDOG_MINUTES", "12"))
+STAGE = ["启动"]
+
+
+def stage(name):
+    """记录当前阶段并打印，看门狗超时时能说出卡在哪"""
+    STAGE[0] = name
+    print("… %s" % name, flush=True)
+
+
+def start_watchdog(minutes):
+    """总时间超过 minutes 就强制退出：网络请求被“慢慢滴数据”拖住时，普通超时管不到"""
+    import threading
+
+    def bite():
+        print("错误：运行超过 %.0f 分钟仍未结束，强制退出。卡在阶段：%s" % (minutes, STAGE[0]), flush=True)
+        os._exit(3)
+
+    t = threading.Timer(minutes * 60, bite)
+    t.daemon = True
+    t.start()
+    return t
+
+
+def now_bj():
+    return datetime.now(BJ).replace(tzinfo=None)
+
+
+def env_or_prompt(name, label, secret=False):
+    v = os.environ.get(name, "").strip()
+    if v:
+        return v
+    if sys.stdin.isatty():
+        return (getpass.getpass if secret else input)(label).strip()
+    raise SystemExit("缺少环境变量 %s" % name)
+
+
+def load_state(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        s = {}
+    s.setdefault("version", 1)
+    s.setdefault("events", {})
+    s.setdefault("notices", {"initialized_terms": [], "seen": []})
+    return s
+
+
+def save_state(path, s):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def rows_from_xls(raw):
+    sh = xlrd.open_workbook(file_contents=raw).sheet_by_index(0)
+    return [[(None if v == "" else v) for v in sh.row_values(r)] for r in range(sh.nrows)]
+
+
+def notice_time(now):
+    """提醒时间：至少留 5 分钟给手机同步，再取整到 5 分钟；深夜改到第二天 07:30"""
+    t = (now + timedelta(minutes=10)).replace(second=0, microsecond=0)
+    t -= timedelta(minutes=t.minute % 5)
+    if t.hour >= 22:
+        t = (t + timedelta(days=1)).replace(hour=7, minute=30)
+    elif t.hour < 7:
+        t = t.replace(hour=7, minute=30)
+    return t
+
+
+def fetch_school(user, pwd):
+    jw = JW()
+    stage("登录教务系统")
+    jw.login(user, pwd)
+    try:
+        t0 = time.time()
+        stage("读取当前学期")
+        term = jw.current_term()
+        stage("读取第 1 周日期")
+        week1 = jw.week1_monday(term)
+        stage("下载课表")
+        raw = jw.download_timetable(term)
+        print("已下载课表（%.1f KB，%.0f 秒）" % (len(raw) / 1024, time.time() - t0))
+        try:
+            stage("读取调停课记录")
+            adjust = jw.adjustments(term)
+        except JWError as e:
+            print("警告：读取调停课记录失败（%s），本次不发调课提醒" % e)
+            adjust = None
+    finally:
+        stage("退出教务系统")
+        jw.logout()
+    return term, week1, raw, adjust
+
+
+def plan_and_apply(cal, state, desired, now, dry_run):
+    """核心同步。返回统计数字。"""
+    stats = dict(created=0, updated=0, adopted=0, deleted=0, unchanged=0, kept_user=0, kept_past=0, conflicts=0, failed=0, refreshed=0)
+    fields = {"system": {}, "user": {}}  # 只记字段名，用于日志说明
+    server = cal.list_etags()
+    events = state["events"]
+    written = set()
+
+    def note(kind, names):
+        for n in names or ["(无法比对)"]:
+            fields[kind][n] = fields[kind].get(n, 0) + 1
+
+    def end_str(dt):
+        return dt.strftime("%Y%m%dT%H%M")
+
+    # 1) 应该存在的课
+    for uid, (vevent, h, end) in desired.items():
+        st, srv = events.get(uid), server.get(uid)
+        ics = T.calendar_text([vevent])
+        if st and st.get("user_changed"):
+            stats["kept_user"] += 1
+            if h != st.get("hash"):
+                stats["conflicts"] += 1
+            continue
+        if st is None:
+            action = "adopt" if srv else "create"
+        elif srv is None:
+            # 你在手机上删掉了这节课：以后不再写回
+            st["user_changed"] = "deleted"
+            stats["kept_user"] += 1
+            continue
+        elif srv != st.get("etag"):
+            # 版本号变了：读回来比对标题、时间、地点、备注，区分“你改的”和“iPhone/iCloud 自动补充的”
+            ours = st.get("khash") or (T.key_hash(vevent) if h == st.get("hash") else None)
+            code, text = cal.get(uid)
+            if code == 404:
+                st["user_changed"] = "deleted"
+                stats["kept_user"] += 1
+                continue
+            theirs = T.key_hash(text) if code == 200 else None
+            diff = T.changed_fields(vevent, text) if (code == 200 and h == st.get("hash")) else None
+            if ours and theirs == ours:
+                stats["refreshed"] += 1
+                note("system", diff)
+                if not dry_run:
+                    st["etag"], st["khash"] = srv, ours
+                if h == st.get("hash"):
+                    stats["unchanged"] += 1
+                    continue
+                if end < now:
+                    stats["kept_past"] += 1
+                    continue
+                action = "update"
+            else:
+                st["user_changed"] = "edited"
+                stats["kept_user"] += 1
+                note("user", diff)
+                if h != st.get("hash"):
+                    stats["conflicts"] += 1
+                continue
+        elif h == st.get("hash"):
+            stats["unchanged"] += 1
+            continue
+        elif end < now:
+            stats["kept_past"] += 1
+            continue
+        else:
+            action = "update"
+        if dry_run:
+            stats[{"create": "created", "adopt": "adopted", "update": "updated"}[action]] += 1
+            continue
+        code, _ = cal.put(uid, ics, etag=srv if action != "create" else None, create=(action == "create"))
+        if code in (200, 201, 204):
+            events[uid] = {"hash": h, "khash": T.key_hash(vevent), "etag": "", "end": end_str(end)}
+            written.add(uid)
+            stats[{"create": "created", "adopt": "adopted", "update": "updated"}[action]] += 1
+        elif code == 412:
+            events.setdefault(uid, {"hash": h, "etag": srv or "", "end": end_str(end)})["user_changed"] = "edited"
+            stats["kept_user"] += 1
+        else:
+            stats["failed"] += 1
+            print("警告：写入失败 HTTP %s" % code)
+
+    # 2) 不再存在的课（只处理本程序记录过的）
+    gone = [u for u in list(events) if u not in desired and not u.startswith("sdust-notice-")]
+    deletable = [u for u in gone if server.get(u) and not events[u].get("user_changed")
+                 and server.get(u) == events[u].get("etag") and events[u].get("end", "") >= end_str(now)]
+    managed = len([u for u in events if not u.startswith("sdust-notice-")])
+    if deletable and len(deletable) > 10 and len(deletable) > MAX_DELETE_RATIO * max(managed, 1):
+        print("安全保护：这次要删除 %d 节课（共 %d 节），比例过高，已跳过所有删除。请检查课表是否正常。" % (len(deletable), managed))
+        stats["failed"] += 1
+        gone = []
+    for uid in gone:
+        if uid in deletable:
+            if dry_run:
+                stats["deleted"] += 1
+                continue
+            code = cal.delete(uid, events[uid].get("etag"))
+            if code in (200, 204, 404):
+                stats["deleted"] += 1
+                events.pop(uid, None)
+            elif code == 412:
+                events.pop(uid, None)
+                stats["kept_user"] += 1
+            else:
+                stats["failed"] += 1
+        elif not dry_run:
+            events.pop(uid, None)  # 已过去、被你改过或已不存在：保留日历里的样子，不再跟踪
+
+    # 3) 用服务器上的最新 ETag 记录本次写入的日程
+    if written and not dry_run:
+        fresh = cal.list_etags()
+        for uid in written:
+            if uid in fresh:
+                events[uid]["etag"] = fresh[uid]
+            else:
+                events.pop(uid, None)
+                stats["failed"] += 1
+    stats["fields"] = fields
+    return stats
+
+
+def handle_notices(cal, state, term, adjust, now, dry_run):
+    if adjust is None:
+        return 0
+    nt = state["notices"]
+    seen = set(nt.get("seen", []))
+    keys = [(adjustment_key(r), r) for r in adjust]
+    if term not in nt.get("initialized_terms", []):
+        # 首次见到这个学期：已有记录只登记，不提醒（课表里已经包含这些调整）
+        if not dry_run:
+            nt.setdefault("initialized_terms", []).append(term)
+            nt["seen"] = sorted(seen | {k for k, _ in keys})
+        print("本学期首次运行：登记已有调停课记录 %d 条，不发提醒" % len(keys))
+        return 0
+    new = [(k, r) for k, r in keys if k not in seen]
+    sent = 0
+    for k, r in new:
+        text = describe_adjustment(r)
+        uid = "sdust-notice-" + hashlib.sha1(k.encode("utf-8")).hexdigest()[:12]
+        start = notice_time(now)
+        v = T.vevent_lines(uid, "调课提醒：" + text[:60], start, start + timedelta(minutes=10),
+                           text + "\n（来自教务系统调停课记录，日历里的课程已按调整后的课表更新）", alarm_at_start=True)
+        if dry_run:
+            sent += 1
+            continue
+        code, _ = cal.put(uid, T.calendar_text([v]), create=True)
+        if code in (200, 201, 204, 412):
+            seen.add(k)
+            sent += 1
+        else:
+            print("警告：写入调课提醒失败 HTTP %s" % code)
+    if not dry_run:
+        nt["seen"] = sorted(seen)
+    return sent
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true", help="只计算要做的改动，不写入日历、不保存状态")
+    ap.add_argument("--state", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "state.json"))
+    ap.add_argument("--xls", help="调试用：用本地 xls 代替从教务系统下载（不读取调停课）")
+    args = ap.parse_args()
+
+    if WATCHDOG_MINUTES > 0 and not sys.stdin.isatty():
+        start_watchdog(WATCHDOG_MINUTES)
+    cal_name = os.environ.get("CALENDAR_NAME", "课表").strip() or "课表"
+    alarm = int(os.environ.get("ALARM_MINUTES", "15") or 0)
+    state = load_state(args.state)
+    now = now_bj()
+    print("运行时间（北京时间）：%s%s" % (now.strftime("%Y-%m-%d %H:%M"), "，试运行模式" if args.dry_run else ""))
+
+    if args.xls:
+        with open(args.xls, "rb") as f:
+            raw = f.read()
+        term, week1, adjust = None, None, None
+    else:
+        user = env_or_prompt("JW_USER", "教务系统账号：")
+        pwd = env_or_prompt("JW_PASS", "教务系统密码（不显示）：", secret=True)
+        term, week1, raw, adjust = fetch_school(user, pwd)
+        pwd = None
+
+    parsed = T.parse_rows(rows_from_xls(raw))
+    term = term or parsed.term
+    parsed.term = term
+    if parsed.error or not parsed.courses:
+        raise SystemExit("课表解析失败或没有课程（%s），本次不改动日历" % (parsed.error or "0 门课"))
+    start = week1 or T.guess_start(term)
+    if not start:
+        raise SystemExit("无法确定第 1 周日期，本次不改动日历")
+    print("学期 %s，第 1 周从 %s 开始（%s），%d 条课程安排" % (term, start, "教务系统" if week1 else "估算", len(parsed.courses)))
+
+    desired = T.desired_events(parsed, start, alarm=alarm)
+    print("应有日程 %d 个" % len(desired))
+
+    cal = CalDAV(env_or_prompt("ICLOUD_USER", "Apple ID："), env_or_prompt("ICLOUD_APP_PASSWORD", "App 专用密码（不显示）：", secret=True))
+    t0 = time.time()
+    stage("连接 iCloud 并查找日历")
+    cal.find_calendar(cal_name)
+    stage("同步日程")
+    stats = plan_and_apply(cal, state, desired, now, args.dry_run)
+    stage("检查调课提醒")
+    sent = handle_notices(cal, state, term, adjust, now, args.dry_run)
+    print("iCloud 同步用时 %.0f 秒" % (time.time() - t0))
+
+    print("结果：新增 %(created)d，更新 %(updated)d，接管 %(adopted)d，删除 %(deleted)d，未变 %(unchanged)d，"
+          "保留你改过的 %(kept_user)d，保留已结束的 %(kept_past)d，冲突 %(conflicts)d，失败 %(failed)d" % stats)
+    if stats["refreshed"]:
+        print("iCloud/iPhone 自动修改过的日程 %d 个（标题、时间、地点、备注没变，继续由程序管理）" % stats["refreshed"])
+    for kind, label in (("system", "自动修改涉及的字段"), ("user", "你改过的日程涉及的字段")):
+        if stats["fields"][kind]:
+            print("%s：%s" % (label, "、".join("%s×%d" % kv for kv in sorted(stats["fields"][kind].items()))))
+    print("调课提醒：%d 条" % sent)
+    if stats["conflicts"]:
+        print("提示：有 %d 节你在手机上改过的课，教务系统里也变了，程序没有覆盖。" % stats["conflicts"])
+
+    if not args.dry_run:
+        state["last_run"] = {"time": now.strftime("%Y-%m-%d %H:%M"), "term": term, "events": len(desired), "stats": stats, "notices": sent}
+        save_state(args.state, state)
+    if stats["failed"]:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (JWError, CalDAVError) as e:
+        print("错误：%s" % e)
+        sys.exit(1)
