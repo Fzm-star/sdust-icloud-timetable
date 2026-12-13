@@ -4,7 +4,8 @@ SDUST 课表 → iCloud 日历 自动同步
 每次运行：
   1. 登录教务系统，下载当前学期课表，读出第 1 周日期和调停课记录；
   2. 把每一次课写进 iCloud 里指定的日历（默认“课表”）：新增、更新、删除；
-  3. 发现新的调停课记录时，在日历里加一条带提醒的“调课提醒”；
+  3. 发现新的调停课记录时，在日历里加一条带提醒的“调课提醒”；课表本身变了（新增、取消、改时间教室）时，
+     加一条带提醒的“课表变化”（已经发过调课提醒的课程不重复提醒）；
   4. 读取考试安排，把每场考试写进同一个日历（考场、座位号写在标题和备注里，默认提前一天和一小时提醒）。
 
 保护规则：
@@ -33,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 
 import xlrd
 
+from sdust_sync import changes as C
 from sdust_sync import exams as X
 from sdust_sync import timetable as T
 from sdust_sync.holidays import Holidays
@@ -167,7 +169,8 @@ def fetch_school(user, pwd, want_exams=True):
 def plan_and_apply(cal, state, desired, now, dry_run, protect=None):
     """核心同步。返回统计数字。
     protect(uid) 为真的日程即使不在 desired 里也不删除、不停止跟踪（比如这次没取到考试安排）"""
-    stats = dict(created=0, updated=0, adopted=0, deleted=0, unchanged=0, kept_user=0, kept_past=0, conflicts=0, failed=0, refreshed=0)
+    stats = dict(created=0, updated=0, adopted=0, deleted=0, unchanged=0, kept_user=0, kept_past=0, conflicts=0, failed=0, refreshed=0,
+                 guarded=False)
     fields = {"system": {}, "user": {}}  # 只记字段名，用于日志说明
     server = cal.list_etags()
     events = state["events"]
@@ -256,6 +259,7 @@ def plan_and_apply(cal, state, desired, now, dry_run, protect=None):
     if deletable and len(deletable) > 10 and len(deletable) > MAX_DELETE_RATIO * max(managed, 1):
         print("安全保护：这次要删除 %d 节课（共 %d 节），比例过高，已跳过所有删除。请检查课表是否正常。" % (len(deletable), managed))
         stats["failed"] += 1
+        stats["guarded"] = True
         gone = []
     for uid in gone:
         if uid in deletable:
@@ -287,7 +291,8 @@ def plan_and_apply(cal, state, desired, now, dry_run, protect=None):
     return stats
 
 
-def handle_notices(cal, state, term, adjust, now, dry_run):
+def handle_notices(cal, state, term, adjust, now, dry_run, collect=None):
+    """collect：传入一个 set，收集这次发了提醒的课程名（课表变化提醒据此去重）"""
     if adjust is None:
         return 0
     nt = state["notices"]
@@ -308,6 +313,8 @@ def handle_notices(cal, state, term, adjust, now, dry_run):
         start = notice_time(now)
         v = T.vevent_lines(uid, "调课提醒：" + text[:60], start, start + timedelta(minutes=10),
                            text + "\n（来自教务系统调停课记录，日历里的课程已按调整后的课表更新）", alarm_at_start=True)
+        if collect is not None:
+            collect.add(T.normalize_name(r.get("kcmc")))
         if dry_run:
             sent += 1
             continue
@@ -320,6 +327,38 @@ def handle_notices(cal, state, term, adjust, now, dry_run):
     if not dry_run:
         nt["seen"] = sorted(seen)
     return sent
+
+
+def handle_changes(cal, state, term, courses, now, dry_run, skip_names=(), guarded=False):
+    """课表和上次记录的比，有新增、取消、变动时写一条带提醒的日程。返回 (发出条数, (新增, 取消, 变动) 门数)"""
+    snap = C.snapshot(courses)
+    prev = state.get("timetable") or {}
+    if prev.get("term") != term or "courses" not in prev:
+        if not dry_run:
+            state["timetable"] = {"term": term, "courses": snap}
+        print("课表变化提醒：本学期首次记录课表（%d 条），不发提醒" % len(snap))
+        return 0, (0, 0, 0)
+    if guarded:
+        print("课表变化提醒：这次触发了删除保护，先不比较课表、不更新记录")
+        return 0, (0, 0, 0)
+    d = C.diff(prev["courses"], snap, skip_names)
+    text = C.describe(d)
+    if not text:
+        if not dry_run:
+            state["timetable"] = {"term": term, "courses": snap}
+        return 0, (0, 0, 0)
+    title, body = text
+    uid = C.notice_uid(term, body)
+    start = notice_time(now)
+    v = T.vevent_lines(uid, title[:70], start, start + timedelta(minutes=10), body, alarm_at_start=True)
+    if dry_run:
+        return 1, C.counts(d)
+    code, _ = cal.put(uid, T.calendar_text([v]), create=True)
+    if code not in (200, 201, 204, 412):
+        print("警告：写入课表变化提醒失败 HTTP %s，下次再试" % code)
+        return 0, C.counts(d)
+    state["timetable"] = {"term": term, "courses": snap}
+    return 1, C.counts(d)
 
 
 def main():
@@ -403,7 +442,11 @@ def main():
     stage("同步日程")
     stats = plan_and_apply(cal, state, desired, now, args.dry_run, protect=keep_exams)
     stage("检查调课提醒")
-    sent = handle_notices(cal, state, term, adjust, now, args.dry_run)
+    adjusted = set()
+    sent = handle_notices(cal, state, term, adjust, now, args.dry_run, collect=adjusted)
+    stage("检查课表变化")
+    changed, (n_add, n_rm, n_chg) = handle_changes(cal, state, term, parsed.courses, now, args.dry_run,
+                                                   skip_names=adjusted, guarded=stats["guarded"])
     print("iCloud 同步用时 %.0f 秒" % (time.time() - t0))
 
     print("结果：新增 %(created)d，更新 %(updated)d，接管 %(adopted)d，删除 %(deleted)d，未变 %(unchanged)d，"
@@ -414,12 +457,14 @@ def main():
         if stats["fields"][kind]:
             print("%s：%s" % (label, "、".join("%s×%d" % kv for kv in sorted(stats["fields"][kind].items()))))
     print("调课提醒：%d 条" % sent)
+    if changed or n_add or n_rm or n_chg:
+        print("课表变化提醒：%d 条（新增 %d 门、取消 %d 门、变动 %d 门）" % (changed, n_add, n_rm, n_chg))
     if stats["conflicts"]:
         print("提示：有 %d 节你在手机上改过的课，教务系统里也变了，程序没有覆盖。" % stats["conflicts"])
 
     if not args.dry_run:
         state["last_run"] = {"time": now.strftime("%Y-%m-%d %H:%M"), "term": term, "events": len(desired), "exams": n_exams,
-                             "stats": stats, "notices": sent}
+                             "stats": stats, "notices": sent, "changes": changed}
         save_state(args.state, state)
     if stats["failed"]:
         sys.exit(1)

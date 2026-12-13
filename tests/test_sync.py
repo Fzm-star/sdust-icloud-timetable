@@ -250,7 +250,56 @@ def main():
     check("ics：折行不超过 75 字节、CRLF 换行", max(len(l.encode()) for l in ics.split("\r\n")) <= 75 and "\n" not in ics.replace("\r\n", ""))
 
     test_exams(base)
+    test_changes(base)
     print("全部通过")
+
+
+def test_changes(base):
+    from sdust_sync import changes as C
+
+    check("变化提醒：周次写法", C.fmt_weeks([1, 2, 3, 5, 7, 8]) == "第1-3,5,7-8周" and C.fmt_weeks([4]) == "第4周")
+    p0 = T.parse_rows(base)
+    moved = T.parse_rows(rows(mon1="高等数学\n王老师;1-16周;1-2节\n讲课学时\n7号楼(J7-201室)"))
+    added = T.parse_rows(rows(extra="线性代数\n赵老师;10-16周;5-6节\n讲课学时\n7号楼(J7-401室)"))
+    gone = T.parse_rows(rows(mon1=""))
+    d = C.diff(C.snapshot(p0.courses), C.snapshot(added.courses))
+    check("变化提醒：认出新增课程", list(d["added"]) == ["线性代数"] and not d["removed"] and not d["changed"])
+    t, body = C.describe(d)
+    check("变化提醒：新增的写法", t == "课表变化：新增线性代数" and "新增：线性代数（周四第5-6节 第10-16周 J7-401室）" in body)
+    d = C.diff(C.snapshot(p0.courses), C.snapshot(moved.courses))
+    t, body = C.describe(d)
+    check("变化提醒：认出换教室", list(d["changed"]) == ["高等数学"] and "原来：周一第1-2节 第1-16周 J7-115室" in body
+          and "现在：周一第1-2节 第1-16周 J7-201室" in body)
+    d = C.diff(C.snapshot(p0.courses), C.snapshot(gone.courses))
+    check("变化提醒：认出取消课程", list(d["removed"]) == ["高等数学"] and C.describe(d)[0] == "课表变化：取消高等数学")
+    check("变化提醒：没变化时不提醒", C.describe(C.diff(C.snapshot(p0.courses), C.snapshot(p0.courses))) is None)
+    check("变化提醒：已发调课提醒的课程不重复", C.describe(C.diff(C.snapshot(p0.courses), C.snapshot(moved.courses), {"高等数学"})) is None)
+
+    cal, st = FakeCal(), {"events": {}, "notices": {"initialized_terms": [], "seen": []}}
+    term = "2026-2027-1"
+    notes = lambda: [u for u in cal.items if u.startswith("sdust-notice-chg-")]  # noqa: E731
+    n, c = sync.handle_changes(cal, st, term, p0.courses, NOW, dry_run=False)
+    check("变化提醒：本学期首次只记录，不提醒", n == 0 and not notes() and st["timetable"]["term"] == term)
+    n, c = sync.handle_changes(cal, st, term, p0.courses, NOW, dry_run=False)
+    check("变化提醒：课表没变不提醒", n == 0 and not notes())
+    n, c = sync.handle_changes(cal, st, term, added.courses, NOW, dry_run=True)
+    check("变化提醒：试运行不写入、不更新记录", n == 1 and not notes() and len(st["timetable"]["courses"]) == len(C.snapshot(p0.courses)))
+    n, c = sync.handle_changes(cal, st, term, added.courses, NOW, dry_run=False, guarded=True)
+    check("变化提醒：触发删除保护时不比较", n == 0 and not notes())
+    n, c = sync.handle_changes(cal, st, term, added.courses, NOW, dry_run=False)
+    v = cal.items[notes()[0]][0] if notes() else ""
+    check("变化提醒：写入 1 条带提醒的日程", n == 1 and c == (1, 0, 0) and len(notes()) == 1 and "TRIGGER:PT0M" in v
+          and "SUMMARY:课表变化：新增线性代数" in v)
+    n, c = sync.handle_changes(cal, st, term, added.courses, NOW, dry_run=False)
+    check("变化提醒：同一变化只提醒一次", n == 0 and len(notes()) == 1)
+    n, c = sync.handle_changes(cal, st, term, moved.courses, NOW, dry_run=False, skip_names={"高等数学"})
+    check("变化提醒：调课提醒已覆盖的课程跳过，其余照常提醒", n == 1 and c == (0, 1, 0) and len(notes()) == 2)
+    n, c = sync.handle_changes(cal, st, "2026-2027-2", p0.courses, NOW, dry_run=False)
+    check("变化提醒：换学期只记录", n == 0 and len(notes()) == 2 and st["timetable"]["term"] == "2026-2027-2")
+    rec = {"kcmc": "高等数学（双语）", "dkbzmc": "调课", "kkzc": "10", "ykcsj": "10102", "kcsj": "10304", "shzt": "通过"}
+    got = set()
+    sync.handle_notices(FakeCal(), {"notices": {"initialized_terms": [term], "seen": []}}, term, [rec], NOW, dry_run=False, collect=got)
+    check("变化提醒：调课提醒收集到的课程名与课表一致", got == {"高等数学"})
 
 
 def exam_row(name, when, room="J7-115", seat="12", kch="X001"):
