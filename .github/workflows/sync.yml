@@ -3,7 +3,7 @@ name: 同步课表
 on:
   schedule:
     - cron: "0 23 * * *"   # 北京时间每天 07:00
-    - cron: "0 11 * * *"   # 北京时间每天 19:00
+    - cron: "30 5 * * *"   # 北京时间每天 13:30（GitHub 常推迟几个小时，太晚会落到学校夜间拦截的时段）
   workflow_dispatch:
     inputs:
       dry_run:

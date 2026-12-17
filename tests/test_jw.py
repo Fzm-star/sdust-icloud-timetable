@@ -42,6 +42,17 @@ class FakeServer:
         raise AssertionError(url)
 
 
+class Refusing:
+    """模拟夜里学校防火墙：所有请求都返回 HTTP 483"""
+
+    def __init__(self):
+        self.calls = 0
+
+    def open(self, req, timeout=None):
+        self.calls += 1
+        raise J.urllib.error.HTTPError(req.full_url, 483, "", {}, None)
+
+
 class Resp:
     def __init__(self, url, body):
         self.url, self.body = url, body
@@ -89,6 +100,16 @@ def main():
     j.opener = s
     j.login("u", "p")
     check("正常情况：一次成功", len(s.posts) == 1)
+
+    r = Refusing()
+    j = J.JW()
+    j.opener = r
+    try:
+        j.login("u", "p")
+        ok = False
+    except J.JWRefused as e:
+        ok = "483" in str(e)
+    check("学校防火墙拒绝（HTTP 483）：直接报“拒绝访问”，不反复重试", ok and r.calls == 1)
     print("全部通过")
 
 

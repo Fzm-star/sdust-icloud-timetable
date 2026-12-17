@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart LR
-    A[GitHub Actions<br/>每天 07:00 / 19:00] -->|账号密码登录| B[教务系统<br/>jwglxt.sdust.edu.cn]
+    A[GitHub Actions<br/>每天 07:00 / 13:30] -->|账号密码登录| B[教务系统<br/>jwglxt.sdust.edu.cn]
     B -->|学期理论课表 xls<br/>调停课记录| A
     A -->|CalDAV<br/>App 专用密码| C[iCloud 日历“课表”]
     C -->|自动同步| D[iPhone / iPad / Mac]
@@ -49,6 +49,7 @@ flowchart LR
 ## 日常使用
 
 - **查看运行情况**：仓库 → Actions。运行失败时 GitHub 会发邮件给你。还没填好 Secrets 时，定时任务会安静跳过，不会发失败邮件。
+- **夜里被学校拦截**：学校防火墙常在夜里拒绝访问（日志里是“HTTP 483”）。GitHub 的定时任务又常推迟几个小时，可能落到夜里。北京时间 22:00 到次日 08:00 被拒时，本次安静跳过，不发失败邮件，等白天的运行再同步；白天也被拒才算失败。
 - **暂停同步**：Actions →“同步课表”→ 右上角 ··· → Disable workflow。
 - **改了密码**：改教务系统密码后更新 `JW_PASS`。改 Apple ID 密码会让所有 App 专用密码失效，需要重新生成并更新 `ICLOUD_APP_PASSWORD`。
 - **从头再来**：删掉 iPhone 上的“课表”日历重新建一个，并删除仓库里的 `state/state.json.enc`，下次运行会重新写入全部课程。

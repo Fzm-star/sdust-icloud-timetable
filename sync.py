@@ -42,7 +42,7 @@ from sdust_sync import grades as G
 from sdust_sync import timetable as T
 from sdust_sync.holidays import Holidays
 from sdust_sync.icloud import CalDAV, CalDAVError
-from sdust_sync.jw import JW, JWError, adjustment_key, describe_adjustment
+from sdust_sync.jw import JW, JWError, JWRefused, adjustment_key, describe_adjustment
 
 for _s in (sys.stdout, sys.stderr):
     if hasattr(_s, "reconfigure"):
@@ -51,6 +51,8 @@ for _s in (sys.stdout, sys.stderr):
 BJ = timezone(timedelta(hours=8))
 MAX_DELETE_RATIO = 0.3
 WATCHDOG_MINUTES = float(os.environ.get("WATCHDOG_MINUTES", "12"))
+# 北京时间 22:00 到次日 08:00：学校防火墙常在这段时间拒绝访问，被拒时安静跳过，不发失败邮件
+NIGHT_START, NIGHT_END = 22, 8
 STAGE = ["启动"]
 
 
@@ -76,6 +78,10 @@ def start_watchdog(minutes):
 
 def now_bj():
     return datetime.now(BJ).replace(tzinfo=None)
+
+
+def is_night(t):
+    return t.hour >= NIGHT_START or t.hour < NIGHT_END
 
 
 def env_or_prompt(name, label, secret=False):
@@ -566,6 +572,14 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except JWRefused as e:
+        if is_night(now_bj()):
+            # GitHub 的定时任务常推迟几个小时，可能落到夜里；白天的运行会补上，这次不算失败
+            prefix = "::notice::" if os.environ.get("GITHUB_ACTIONS") else ""
+            print("%s%s。夜里学校常这样拦截，本次跳过，等白天的运行再同步。" % (prefix, e))
+            sys.exit(0)
+        print("错误：%s（白天也被拒，可能是学校改了访问规则）" % e)
+        sys.exit(1)
     except (JWError, CalDAVError) as e:
         print("错误：%s" % e)
         sys.exit(1)

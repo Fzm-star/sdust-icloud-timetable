@@ -3,6 +3,7 @@ import http.cookiejar
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date
@@ -13,6 +14,14 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 
 class JWError(Exception):
     pass
+
+
+class JWRefused(JWError):
+    """教务系统直接拒绝访问（学校防火墙返回 HTTP 483 等）。夜里常见，重试也没用"""
+
+
+# 学校防火墙拦截时返回的状态码（不是标准 HTTP 状态码）
+REFUSED_CODES = (483,)
 
 
 def encode_login(account, password, sess):
@@ -52,6 +61,8 @@ class JW:
                 with self.opener.open(req, timeout=30) as r:
                     return r.geturl(), r.headers.get("Content-Type", ""), r.read()
             except OSError as e:  # 网络抖动时重试
+                if isinstance(e, urllib.error.HTTPError) and e.code in REFUSED_CODES:
+                    raise JWRefused("教务系统拒绝访问（HTTP %d）" % e.code)
                 last = e
                 short = path.split("?")[0]
                 if attempt < retries:
@@ -102,7 +113,7 @@ class JW:
             try:
                 last = self._login_once(account, password)
             except JWError as e:
-                if "验证码" in str(e):
+                if "验证码" in str(e) or isinstance(e, JWRefused):
                     raise
                 last = str(e)
             if last is None:
