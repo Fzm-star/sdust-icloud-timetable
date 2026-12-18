@@ -150,13 +150,30 @@ class JW:
                 return date(y, m, d)
         return None
 
-    def download_timetable(self, term):
-        """下载“学期理论课表”xls 原文件"""
-        _, ct, raw = self._req("/jsxsd/xskb/xskb_print.do?" + urllib.parse.urlencode({"xnxq01id": term}),
-                               referer=BASE + "/jsxsd/xskb/xskb_list.do?viweType=0")
-        if raw[:8] != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-            raise JWError("下载的课表不是 xls 文件（%s，%d 字节）" % (ct, len(raw)))
-        return raw
+    @classmethod
+    def _snippet(cls, raw, ctype=""):
+        """服务器返回的短网页里的文字（去掉标签，长串数字打码），便于在日志里看出是什么提示"""
+        text = re.sub(r"<[^>]*>", " ", cls._text(raw, ctype))
+        text = re.sub(r"\d{6,}", "***", re.sub(r"\s+", " ", text)).strip()
+        return text[:80] or "（没有文字）"
+
+    def download_timetable(self, term, attempts=2):
+        """下载“学期理论课表”xls 原文件。偶尔会拿到一小段网页而不是文件：
+        先重新打开课表页，等一会再下载一次"""
+        list_url = "/jsxsd/xskb/xskb_list.do?viweType=0"
+        for i in range(attempts):
+            _, ct, raw = self._req("/jsxsd/xskb/xskb_print.do?" + urllib.parse.urlencode({"xnxq01id": term}),
+                                   referer=BASE + list_url)
+            if raw[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+                if i:
+                    print("  第 %d 次下载课表成功" % (i + 1))
+                return raw
+            why = "%s，%d 字节，内容：%s" % (ct, len(raw), self._snippet(raw, ct))
+            if i + 1 < attempts:
+                print("  下载的课表不是 xls 文件（%s），10 秒后重新打开课表页再试" % why)
+                time.sleep(10)
+                self._req(list_url, referer=self.main_url)
+        raise JWError("下载的课表不是 xls 文件（%s）" % why)
 
     def adjustments(self, term):
         """调停课明细（教务系统官方记录）"""

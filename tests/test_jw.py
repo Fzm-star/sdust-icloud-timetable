@@ -53,6 +53,24 @@ class Refusing:
         raise J.urllib.error.HTTPError(req.full_url, 483, "", {}, None)
 
 
+class Flaky:
+    """课表下载依次返回给定内容；记录下载和打开课表页的次数"""
+
+    def __init__(self, bodies):
+        self.bodies = list(bodies)
+        self.prints = 0
+        self.lists = 0
+
+    def open(self, req, timeout=None):
+        if "xskb_print.do" in req.full_url:
+            self.prints += 1
+            return Resp(req.full_url, self.bodies.pop(0))
+        if "xskb_list.do" in req.full_url:
+            self.lists += 1
+            return Resp(req.full_url, b"<html></html>")
+        raise AssertionError(req.full_url)
+
+
 class Resp:
     def __init__(self, url, body):
         self.url, self.body = url, body
@@ -110,6 +128,22 @@ def main():
     except J.JWRefused as e:
         ok = "483" in str(e)
     check("学校防火墙拒绝（HTTP 483）：直接报“拒绝访问”，不反复重试", ok and r.calls == 1)
+
+    XLS = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1rest"
+    f = Flaky([b"<script>alert('\xe7\xb3\xbb\xe7\xbb\x9f\xe7\xb9\x81\xe5\xbf\x99 202411100805');</script>", XLS])
+    j = J.JW()
+    j.opener = f
+    check("课表下载先拿到短网页：重新打开课表页后再下载成功", j.download_timetable("t") == XLS and f.prints == 2 and f.lists == 1)
+
+    f = Flaky([b"<html>busy 202411100805</html>"] * 2)
+    j = J.JW()
+    j.opener = f
+    try:
+        j.download_timetable("t")
+        ok = False
+    except J.JWError as e:
+        ok = "busy" in str(e) and "202411100805" not in str(e)
+    check("课表下载两次都失败：报错里带上网页文字，长串数字打码", ok and f.prints == 2)
     print("全部通过")
 
 
